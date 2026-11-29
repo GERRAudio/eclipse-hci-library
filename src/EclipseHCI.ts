@@ -17,8 +17,25 @@ export class EclipseHCI extends EventEmitter {
     private isProcessingQueue: boolean;
     public showDebug: boolean = false; // Add debug flag
     private processResponse: ProcessResponse;
+    private connectTimeoutMs: number;
 
-    constructor(address: string, rateLimitMs: number = 100) {
+    /** HCI 2.0 TCP port range on the Eclipse CPU card; tried from highest to lowest. */
+    public static readonly FIRST_PORT = 52020;
+    public static readonly LAST_PORT = 52001;
+
+    /**
+     * Resolves with the TCP port once a connection is made, or rejects with an
+     * EclipseConnectError when no port in 52020-52001 accepts a connection.
+     * Await this before relying on the connection:
+     *
+     *     const hci = new EclipseHCI('172.16.42.131');
+     *     try { const port = await hci.ready; } catch (e) { ... e.attempts ... }
+     *
+     * The same outcome is also emitted as 'connected' (port) or 'connectFailed' (error).
+     */
+    public readonly ready: Promise<number>;
+
+    constructor(address: string, rateLimitMs: number = 100, connectTimeoutMs: number = 3000) {
         super(); // Call EventEmitter constructor
         this.address = address;
         this.connected = false;
@@ -29,10 +46,14 @@ export class EclipseHCI extends EventEmitter {
         this.queueProcessor = null;
         this.rateLimitMs = rateLimitMs;
         this.isProcessingQueue = false;
+        this.connectTimeoutMs = connectTimeoutMs;
         this.processResponse = new ProcessResponse(this); // Initialize ProcessResponse with reference to this
 
-        // Attempt to connect automatically on instantiation
-        this.connect();
+        // Attempt to connect automatically on instantiation.
+        this.ready = this.connect();
+        // Mark the rejection as handled so a failed connect can't crash the host process
+        // (Node treats an unhandled rejection as fatal); callers still see it via `await ready`.
+        this.ready.catch(() => { /* reported via 'connectFailed' and `ready` */ });
     }
 
     // Debug method that only outputs when showDebug is true
@@ -42,53 +63,66 @@ export class EclipseHCI extends EventEmitter {
         }
     }
 
-    private async connect(): Promise<void> {
-        // Try ports from 52020 down to 52001
-        for (let port = 52020; port >= 52001; port--) {
+    /**
+     * Try each HCI port in turn (52020 down to 52001) until one accepts a TCP connection.
+     * Resolves with the port used. If every port fails, rejects with an EclipseConnectError
+     * that lists the reason for each port, and emits 'connectFailed'.
+     */
+    private async connect(): Promise<number> {
+        const attempts: { port: number; error: string }[] = [];
+
+        for (let port = EclipseHCI.FIRST_PORT; port >= EclipseHCI.LAST_PORT; port--) {
             try {
                 this.writeDebug(`EHX---Connecting to ${this.address}:${port}`);
-                this.tryConnect(port);
+                await this.tryConnect(port);
                 this.port = port;
                 this.writeDebug(`EHX---Connected to ${this.address}:${port}`);
-                return;
+                this.emit('connected', port);
+                return port;
             } catch (error) {
-                console.error(`Failed to connect to port ${port}`);
-                continue;
+                const reason = error instanceof Error ? error.message : String(error);
+                attempts.push({ port, error: reason });
+                this.writeDebug(`EHX---Port ${port} failed: ${reason}`);
             }
         }
 
-        console.error(`Failed to connect to ${this.address} on any port (52020-52001)`);
-        throw new Error(`Unable to establish connection to ${this.address}`);
+        const failure = new EclipseConnectError(this.address, attempts);
+        console.error(failure.message);
+        this.emit('connectFailed', failure);
+        throw failure;
     }
 
     private tryConnect(port: number): Promise<void> {
         return new Promise((resolve, reject) => {
-            this.writeDebug(`EHX---creating socket ${this.address}\n`);
             const socket = new net.Socket();
-            socket.setTimeout(15000); // ms timeout
-            this.writeDebug(`EHX---socket created ${this.address}\n`);
-            this.writeDebug('====================================================Waiting');
+            let settled = false;
 
-            const timeout = setTimeout(() => {
-                socket.destroy();
-                reject(new Error(`EHX----Connection timeout on port ${port}`));
-            }, 12000); // mssecond timeout
-
-            this.writeDebug(`EHX---attempt to connect ${this.address},${port}\n`);
-            socket.connect(port, this.address, () => {
+            const fail = (error: Error) => {
+                if (settled) return;
+                settled = true;
                 clearTimeout(timeout);
+                socket.destroy();
+                reject(error);
+            };
+
+            const timeout = setTimeout(
+                () => fail(new Error(`timeout after ${this.connectTimeoutMs} ms`)),
+                this.connectTimeoutMs
+            );
+
+            // Only for the connect phase; removed once connected so the live
+            // socket's errors are handled by setupSocketHandlers().
+            const onConnectError = (error: Error) => fail(error);
+            socket.once('error', onConnectError);
+
+            socket.connect(port, this.address, () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeout);
+                socket.removeListener('error', onConnectError);
                 this.socket = socket;
                 this.setupSocketHandlers();
                 resolve();
-                this.writeDebug(`EHX---resolved socket ${this.socket}\n`);
-            });
-
-            socket.on('error', (error) => {
-                clearTimeout(timeout);
-                this.writeDebug(`EHX---socket error ${this.socket}\n`);
-                socket.destroy();
-                reject(error);
-
             });
         });
     }
@@ -324,6 +358,24 @@ export class EclipseHCI extends EventEmitter {
 
     getConnectedPort(): number | null {
         return this.port;
+    }
+}
+
+/**
+ * Thrown (via EclipseHCI.ready) when no HCI port on the matrix accepts a connection.
+ * `attempts` holds the reason for every port tried, e.g. ECONNREFUSED or a timeout.
+ */
+export class EclipseConnectError extends Error {
+    public readonly address: string;
+    public readonly attempts: { port: number; error: string }[];
+
+    constructor(address: string, attempts: { port: number; error: string }[]) {
+        const summary = attempts.map(a => `${a.port}: ${a.error}`).join('; ');
+        super(`Unable to connect to Eclipse HCI at ${address} on any port ` +
+              `${EclipseHCI.FIRST_PORT}-${EclipseHCI.LAST_PORT}. ${summary}`);
+        this.name = 'EclipseConnectError';
+        this.address = address;
+        this.attempts = attempts;
     }
 }
 
